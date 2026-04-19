@@ -923,7 +923,6 @@ def main() -> None:
         project=args.wandb_project,
         entity=args.wandb_entity,
         name=args.wandb_run_name or args.run_id,
-        id=args.run_id,
         mode=args.wandb_mode,
         config=wandb_config,
         dir=str(out_dir),
