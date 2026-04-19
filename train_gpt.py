@@ -24,8 +24,13 @@ import sentencepiece as spm
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+import wandb
+from dotenv import load_dotenv
 from torch import Tensor, nn
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+# Load variables from a local .env before Hyperparameters reads os.environ at class-definition time.
+load_dotenv(override=False)
 
 # -----------------------------
 # HYPERPARAMETERS
@@ -85,6 +90,23 @@ class Hyperparameters:
     beta2 = float(os.environ.get("BETA2", 0.95))
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-8))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
+
+    # wandb config.
+    wandb_project = os.environ.get("WANDB_PROJECT", "parameter-golf")
+    wandb_entity = os.environ.get("WANDB_ENTITY", None)
+    wandb_run_name = os.environ.get("WANDB_RUN_NAME", None)
+    wandb_mode = os.environ.get("WANDB_MODE", "online")
+
+    # Final post-training sampling. Prompts are separated by '||' so the string can be
+    # set cleanly from shell / .env without worrying about newline escaping.
+    sample_prompts = os.environ.get(
+        "SAMPLE_PROMPTS",
+        "||The ||Once upon a time||In the beginning",
+    )
+    sample_max_new_tokens = int(os.environ.get("SAMPLE_MAX_NEW_TOKENS", 128))
+    sample_temperature = float(os.environ.get("SAMPLE_TEMPERATURE", 0.8))
+    sample_top_k = int(os.environ.get("SAMPLE_TOP_K", 40))
+    sample_seed = int(os.environ.get("SAMPLE_SEED", 0))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -697,12 +719,11 @@ class GPT(nn.Module):
             if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
                 nn.init.zeros_(module.weight)
 
-    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+    def _hidden_states(self, input_ids: Tensor) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
-
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
             x = self.blocks[i](x, x0)
@@ -711,17 +732,45 @@ class GPT(nn.Module):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
             x = self.blocks[self.num_encoder_layers + i](x, x0)
+        return self.final_norm(x)
 
-        x = self.final_norm(x).reshape(-1, x.size(-1))
-        targets = target_ids.reshape(-1)
+    def _project_logits(self, hidden: Tensor) -> Tensor:
         if self.tie_embeddings:
-            logits_proj = F.linear(x, self.tok_emb.weight)
+            logits_proj = F.linear(hidden, self.tok_emb.weight)
         else:
             if self.lm_head is None:
                 raise RuntimeError("lm_head is required when tie_embeddings=False")
-            logits_proj = self.lm_head(x)
-        logits = self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
-        return F.cross_entropy(logits.float(), targets, reduction="mean")
+            logits_proj = self.lm_head(hidden)
+        return self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
+
+    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
+        hidden = self._hidden_states(input_ids).reshape(-1, self.tok_emb.weight.size(-1))
+        logits = self._project_logits(hidden)
+        return F.cross_entropy(logits.float(), target_ids.reshape(-1), reduction="mean")
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int = 0,
+    ) -> Tensor:
+        ids = input_ids
+        for _ in range(max_new_tokens):
+            hidden = self._hidden_states(ids)[:, -1, :]
+            logits = self._project_logits(hidden).float()
+            if temperature <= 0.0:
+                next_id = torch.argmax(logits, dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                if top_k and top_k > 0:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits = torch.where(logits < v[:, [-1]], torch.full_like(logits, float("-inf")), logits)
+                probs = F.softmax(logits, dim=-1)
+                next_id = torch.multinomial(probs, num_samples=1)
+            ids = torch.cat([ids, next_id.to(ids.dtype)], dim=-1)
+        return ids
 
 
 # -----------------------------
@@ -782,6 +831,33 @@ def main() -> None:
         if logfile is not None:
             with open(logfile, "a", encoding="utf-8") as f:
                 print(msg, file=f)
+
+    # -----------------------------
+    # WANDB INIT
+    # -----------------------------
+    # Only the master process logs to wandb so distributed runs produce a single timeline.
+    wandb_config = {
+        k: v
+        for k, v in vars(Hyperparameters).items()
+        if not k.startswith("_") and isinstance(v, (int, float, str, bool))
+    }
+    wandb_config["world_size"] = world_size
+    wandb_config["grad_accum_steps"] = grad_accum_steps
+    wandb_config["framework"] = "torch"
+    if master_process:
+        wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name or args.run_id,
+            id=args.run_id,
+            mode=args.wandb_mode,
+            config=wandb_config,
+            dir="logs",
+        )
+
+    def wandb_log(data: dict, step: int | None = None) -> None:
+        if master_process and wandb.run is not None:
+            wandb.log(data, step=step)
 
     log0(code, console=False)
     log0("=" * 100, console=False)
@@ -993,6 +1069,15 @@ def main() -> None:
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                 f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
             )
+            wandb_log(
+                {
+                    "val/loss": val_loss,
+                    "val/bpb": val_bpb,
+                    "train/time_ms": training_time_ms,
+                    "train/step_avg_ms": training_time_ms / max(step, 1),
+                },
+                step=step,
+            )
             torch.cuda.synchronize()
             t0 = time.perf_counter()
 
@@ -1044,6 +1129,17 @@ def main() -> None:
                 f"step:{step}/{args.iterations} train_loss:{train_loss.item():.4f} "
                 f"train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms / step:.2f}ms"
             )
+            wandb_log(
+                {
+                    "train/loss": float(train_loss.item()),
+                    "train/time_ms": approx_training_time_ms,
+                    "train/step_avg_ms": approx_training_time_ms / step,
+                    "train/lr_scale": scale,
+                    "train/muon_momentum": muon_momentum,
+                    "train/tokens": step * args.train_batch_tokens,
+                },
+                step=step,
+            )
 
         # Needed to sync whether we've reached the wallclock cap.
         reached_cap = max_wallclock_ms is not None and approx_training_time_ms >= max_wallclock_ms
@@ -1072,6 +1168,13 @@ def main() -> None:
         log0(f"Serialized model: {model_bytes} bytes")
         log0(f"Code size: {code_bytes} bytes")
         log0(f"Total submission size: {model_bytes + code_bytes} bytes")
+        wandb_log(
+            {
+                "final/model_bytes_raw": model_bytes,
+                "final/code_bytes": code_bytes,
+                "final/submission_bytes_raw": model_bytes + code_bytes,
+            }
+        )
 
     quant_obj, quant_stats = quantize_state_dict_int8(base_model.state_dict())
     quant_buf = io.BytesIO()
@@ -1090,6 +1193,14 @@ def main() -> None:
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
         log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+        wandb_log(
+            {
+                "final/model_bytes_int8_zlib": quant_file_bytes,
+                "final/submission_bytes_int8_zlib": quant_file_bytes + code_bytes,
+                "final/quant_payload_bytes": quant_stats["int8_payload_bytes"],
+                "final/quant_payload_ratio": ratio,
+            }
+        )
 
     if distributed:
         dist.barrier()
@@ -1117,6 +1228,56 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+
+    # -----------------------------
+    # POST-TRAINING SAMPLES
+    # -----------------------------
+    # Run on the master process only and then broadcast a barrier. The dequantized
+    # weights are already loaded into base_model above, so we are sampling from the
+    # int8+zlib roundtrip (what would actually be shipped).
+    if master_process:
+        prompts = [p for p in args.sample_prompts.split("||")]
+        if args.sample_seed:
+            torch.manual_seed(args.sample_seed)
+            torch.cuda.manual_seed_all(args.sample_seed)
+        bos = int(getattr(sp, "bos_id", lambda: -1)())
+        base_model.eval()
+        rows: list[tuple[str, str, str]] = []
+        log0("=" * 100)
+        log0("post_training_samples:")
+        for prompt in prompts:
+            prompt_ids = list(sp.encode(prompt)) if prompt else []
+            if bos is not None and bos >= 0:
+                prompt_ids = [bos] + prompt_ids
+            if not prompt_ids:
+                prompt_ids = [0]
+            input_ids = torch.tensor([prompt_ids], dtype=torch.int64, device=device)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                output_ids = base_model.generate(
+                    input_ids,
+                    max_new_tokens=args.sample_max_new_tokens,
+                    temperature=args.sample_temperature,
+                    top_k=args.sample_top_k,
+                )
+            full_ids = output_ids[0].tolist()
+            continuation_ids = full_ids[len(prompt_ids):]
+            prompt_text = sp.decode(prompt_ids) if prompt_ids else ""
+            continuation_text = sp.decode(continuation_ids)
+            full_text = prompt_text + continuation_text
+            rows.append((prompt or "<empty>", continuation_text, full_text))
+            log0(f"  prompt={prompt!r}")
+            log0(f"  sample={full_text!r}")
+        base_model.train()
+        if wandb.run is not None:
+            table = wandb.Table(columns=["prompt", "continuation", "full_text"], data=[list(r) for r in rows])
+            wandb.log({"samples/final": table})
+            for i, (_, _, full_text) in enumerate(rows):
+                wandb.run.summary[f"samples/final_{i}"] = full_text
+
+    if master_process and wandb.run is not None:
+        wandb.run.summary["final/int8_zlib_val_loss"] = q_val_loss
+        wandb.run.summary["final/int8_zlib_val_bpb"] = q_val_bpb
+        wandb.finish()
 
     if distributed:
         dist.destroy_process_group()

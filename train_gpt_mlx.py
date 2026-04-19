@@ -20,11 +20,16 @@ from pathlib import Path
 
 import numpy as np
 import sentencepiece as spm
+import wandb
+from dotenv import load_dotenv
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten, tree_unflatten
+
+# Load variables from a local .env before Hyperparameters reads os.environ at class-definition time.
+load_dotenv(override=False)
 
 # ==============================================================================
 # SHARD FORMAT + COMPUTE DTYPE
@@ -95,6 +100,22 @@ class Hyperparameters:
     grad_clip_norm: float = float(os.environ.get("GRAD_CLIP_NORM", 0.0))
 
     out_dir: str = os.environ.get("OUT_DIR", "logs")
+
+    # wandb config.
+    wandb_project: str = os.environ.get("WANDB_PROJECT", "parameter-golf")
+    wandb_entity: str | None = os.environ.get("WANDB_ENTITY", None)
+    wandb_run_name: str | None = os.environ.get("WANDB_RUN_NAME", None)
+    wandb_mode: str = os.environ.get("WANDB_MODE", "online")
+
+    # Final post-training sampling.
+    sample_prompts: str = os.environ.get(
+        "SAMPLE_PROMPTS",
+        "||The ||Once upon a time||In the beginning",
+    )
+    sample_max_new_tokens: int = int(os.environ.get("SAMPLE_MAX_NEW_TOKENS", 128))
+    sample_temperature: float = float(os.environ.get("SAMPLE_TEMPERATURE", 0.8))
+    sample_top_k: int = int(os.environ.get("SAMPLE_TOP_K", 40))
+    sample_seed: int = int(os.environ.get("SAMPLE_SEED", 0))
 
     @property
     def train_files(self) -> str:
@@ -431,6 +452,38 @@ class GPT(nn.Module):
                 x = x + self.skip_weights[i].astype(x.dtype)[None, None, :] * skips.pop()
             x = self.blocks[self.num_encoder_layers + i](x, x0)
         return self.final_norm(x)
+
+    def last_token_logits(self, input_ids: mx.array) -> mx.array:
+        h = self(input_ids)
+        last = h[:, -1, :]
+        logits_proj = last @ self.tok_emb.weight.astype(last.dtype).T
+        return self.softcap(logits_proj).astype(mx.float32)
+
+    def generate(
+        self,
+        input_ids: mx.array,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int = 0,
+    ) -> mx.array:
+        ids = input_ids
+        for _ in range(max_new_tokens):
+            logits = self.last_token_logits(ids)
+            if temperature <= 0.0:
+                next_id = mx.argmax(logits, axis=-1, keepdims=True)
+            else:
+                logits = logits / temperature
+                if top_k and top_k > 0:
+                    k = min(int(top_k), int(logits.shape[-1]))
+                    sorted_logits = mx.sort(logits, axis=-1)
+                    kth = sorted_logits[:, -k : -k + 1]
+                    neg_inf = mx.full(logits.shape, -1e30, dtype=logits.dtype)
+                    logits = mx.where(logits < kth, neg_inf, logits)
+                probs = mx.softmax(logits, axis=-1)
+                next_id = mx.random.categorical(mx.log(probs + 1e-30)).reshape(-1, 1)
+            ids = mx.concatenate([ids, next_id.astype(ids.dtype)], axis=-1)
+            mx.eval(ids)
+        return ids
 
     def loss(self, input_ids: mx.array, target_ids: mx.array) -> mx.array:
         # Cross-entropy over flattened tokens. We keep optional logit chunking because it is a useful
@@ -856,6 +909,26 @@ def main() -> None:
     log(f"Running MLX {mx.__version__}", console=False)
     log("=" * 100, console=False)
 
+    # ==============================================================================
+    # WANDB INIT
+    # ==============================================================================
+    wandb_config = {
+        k: getattr(args, k)
+        for k in dir(args)
+        if not k.startswith("_") and isinstance(getattr(args, k), (int, float, str, bool))
+    }
+    wandb_config["framework"] = "mlx"
+    wandb_config["mlx_version"] = mx.__version__
+    wandb.init(
+        project=args.wandb_project,
+        entity=args.wandb_entity,
+        name=args.wandb_run_name or args.run_id,
+        id=args.run_id,
+        mode=args.wandb_mode,
+        config=wandb_config,
+        dir=str(out_dir),
+    )
+
     if not args.tie_embeddings:
         raise NotImplementedError("train_gpt_mlx.py only supports tied embeddings")
     if not args.tokenizer_path.endswith(".model"):
@@ -1019,6 +1092,15 @@ def main() -> None:
                     f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                     f"train_time:{train_time_ms:.0f}ms step_avg:{train_time_ms / max(step, 1):.2f}ms"
                 )
+            wandb.log(
+                {
+                    "val/loss": val_loss,
+                    "val/bpb": val_bpb,
+                    "train/time_ms": train_time_ms,
+                    "train/step_avg_ms": train_time_ms / max(step, 1),
+                },
+                step=step,
+            )
             t0 = time.perf_counter()
         if last_step:
             if stop_after_step is not None and step < args.iterations:
@@ -1053,6 +1135,17 @@ def main() -> None:
                 f"step:{step}/{args.iterations} train_loss:{train_loss_value:.4f} "
                 f"train_time:{approx_train_time_ms:.0f}ms step_avg:{approx_train_time_ms / step:.2f}ms tok_s:{tok_s:.0f}"
             )
+            wandb.log(
+                {
+                    "train/loss": train_loss_value,
+                    "train/time_ms": approx_train_time_ms,
+                    "train/step_avg_ms": approx_train_time_ms / step,
+                    "train/tok_s": tok_s,
+                    "train/lr_scale": lr_mul,
+                    "train/tokens": step * args.train_batch_tokens,
+                },
+                step=step,
+            )
         if max_wallclock_ms is not None and stop_after_step is None and approx_train_time_ms >= max_wallclock_ms:
             stop_after_step = step
 
@@ -1066,6 +1159,13 @@ def main() -> None:
     flat_state = {k: v for k, v in tree_flatten(model.state)}
     mx.savez(str(out_path), **flat_state)
     log(f"saved_model:{out_path} bytes:{out_path.stat().st_size}")
+    code_bytes = len(code.encode("utf-8"))
+    wandb.log(
+        {
+            "final/model_bytes_raw": out_path.stat().st_size,
+            "final/code_bytes": code_bytes,
+        }
+    )
 
     quant_obj, quant_stats = quantize_state_dict_int8(flat_state)
     quant_raw = pickle.dumps(quant_obj, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1079,6 +1179,14 @@ def main() -> None:
     log(
         f"serialized_model_int8_zlib:{quant_file_bytes} bytes "
         f"(payload:{quant_stats['int8_payload_bytes']} raw_pickle:{quant_serialized_bytes} payload_ratio:{ratio:.2f}x)"
+    )
+    wandb.log(
+        {
+            "final/model_bytes_int8_zlib": quant_file_bytes,
+            "final/submission_bytes_int8_zlib": quant_file_bytes + code_bytes,
+            "final/quant_payload_bytes": quant_stats["int8_payload_bytes"],
+            "final/quant_payload_ratio": ratio,
+        }
     )
 
     with quant_path.open("rb") as f:
@@ -1098,6 +1206,50 @@ def main() -> None:
     q_eval_ms = 1000.0 * (time.perf_counter() - q_t0)
     log(f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} eval_time:{q_eval_ms:.0f}ms")
     log(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+
+    # ==============================================================================
+    # POST-TRAINING SAMPLES
+    # ==============================================================================
+    # Samples come from the dequantized int8+zlib model (what would ship), not the
+    # pre-quantization weights.
+    prompts = [p for p in args.sample_prompts.split("||")]
+    if args.sample_seed:
+        mx.random.seed(args.sample_seed)
+    bos = int(getattr(sp, "bos_id", lambda: -1)())
+    rows: list[tuple[str, str, str]] = []
+    log("=" * 100)
+    log("post_training_samples:")
+    for prompt in prompts:
+        prompt_ids = list(sp.encode(prompt)) if prompt else []
+        if bos is not None and bos >= 0:
+            prompt_ids = [bos] + prompt_ids
+        if not prompt_ids:
+            prompt_ids = [0]
+        input_ids = mx.array(np.array([prompt_ids], dtype=np.int32), dtype=mx.int32)
+        output_ids = model.generate(
+            input_ids,
+            max_new_tokens=args.sample_max_new_tokens,
+            temperature=args.sample_temperature,
+            top_k=args.sample_top_k,
+        )
+        mx.eval(output_ids)
+        full_ids = np.array(output_ids)[0].tolist()
+        continuation_ids = full_ids[len(prompt_ids):]
+        prompt_text = sp.decode(prompt_ids) if prompt_ids else ""
+        continuation_text = sp.decode(continuation_ids)
+        full_text = prompt_text + continuation_text
+        rows.append((prompt or "<empty>", continuation_text, full_text))
+        log(f"  prompt={prompt!r}")
+        log(f"  sample={full_text!r}")
+
+    if wandb.run is not None:
+        table = wandb.Table(columns=["prompt", "continuation", "full_text"], data=[list(r) for r in rows])
+        wandb.log({"samples/final": table})
+        for i, (_, _, full_text) in enumerate(rows):
+            wandb.run.summary[f"samples/final_{i}"] = full_text
+        wandb.run.summary["final/int8_zlib_val_loss"] = q_val_loss
+        wandb.run.summary["final/int8_zlib_val_bpb"] = q_val_bpb
+        wandb.finish()
 
 
 if __name__ == "__main__":
