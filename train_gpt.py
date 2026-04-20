@@ -63,6 +63,10 @@ class Hyperparameters:
     train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 1024))
     max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 600.0))
     qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 1.5))
+    feedback_enable = bool(int(os.environ.get("FEEDBACK_ENABLE", "1")))
+    feedback_phase_start_frac = float(os.environ.get("FEEDBACK_PHASE_START_FRAC", 0.99))
+    feedback_layers = os.environ.get("FEEDBACK_LAYERS", "0")
+    feedback_gate_lr_mult = float(os.environ.get("FEEDBACK_GATE_LR_MULT", 4.0))
 
     # Model shape.
     vocab_size = int(os.environ.get("VOCAB_SIZE", 1024))
@@ -241,6 +245,7 @@ def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
 def eval_val(
     args: Hyperparameters,
     model: nn.Module,
+    h_final_fn,
     rank: int,
     world_size: int,
     device: torch.device,
@@ -249,6 +254,7 @@ def eval_val(
     base_bytes_lut: Tensor,
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
+    feedback_active: bool = False,
 ) -> tuple[float, float]:
     # Validation computes two metrics:
     # - val_loss: token cross-entropy (natural log)
@@ -278,7 +284,10 @@ def eval_val(
             x = local[:-1].reshape(-1, args.train_seq_len)
             y = local[1:].reshape(-1, args.train_seq_len)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                batch_loss = model(x, y).detach()
+                if feedback_active:
+                    batch_loss = model(x, y, h_final_fn(x)).detach()
+                else:
+                    batch_loss = model(x, y).detach()
             batch_token_count = float(y.numel())
             val_loss_sum += batch_loss.to(torch.float64) * batch_token_count
             val_token_count += batch_token_count
@@ -311,7 +320,7 @@ CONTROL_TENSOR_NAME_PATTERNS = tuple(
     pattern
     for pattern in os.environ.get(
         "CONTROL_TENSOR_NAME_PATTERNS",
-        "attn_scale,attn_scales,mlp_scale,mlp_scales,resid_mix,resid_mixes,q_gain,skip_weight,skip_weights",
+        "attn_scale,attn_scales,mlp_scale,mlp_scales,resid_mix,resid_mixes,q_gain,skip_weight,skip_weights,feedback_gate",
     ).split(",")
     if pattern
 )
@@ -625,6 +634,54 @@ class CausalSelfAttention(nn.Module):
         return self.proj(y)
 
 
+class FeedbackAttention(nn.Module):
+    def __init__(self, dim: int, num_heads: int, num_kv_heads: int, rope_base: float):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError("model_dim must be divisible by num_heads")
+        if num_heads % num_kv_heads != 0:
+            raise ValueError("num_heads must be divisible by num_kv_heads")
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = dim // num_heads
+        if self.head_dim % 2 != 0:
+            raise ValueError("head_dim must be even for RoPE")
+        kv_dim = self.num_kv_heads * self.head_dim
+        self.c_q = CastedLinear(dim, dim, bias=False)
+        self.c_k = CastedLinear(dim, kv_dim, bias=False)
+        self.c_v = CastedLinear(dim, kv_dim, bias=False)
+        self.proj = CastedLinear(dim, dim, bias=False)
+        self.proj._zero_init = True
+        nn.init.zeros_(self.proj.weight)
+        self.feedback_gate = nn.Parameter(torch.zeros((), dtype=torch.float32))
+        self.rotary = Rotary(self.head_dim, base=rope_base)
+
+    def forward(self, x: Tensor, h_final: Tensor) -> Tensor:
+        bsz, seqlen, dim = x.shape
+        q = self.c_q(x).reshape(bsz, seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.c_k(h_final).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.c_v(h_final).reshape(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        q = F.rms_norm(q, (q.size(-1),))
+        k = F.rms_norm(k, (k.size(-1),))
+        cos, sin = self.rotary(seqlen, x.device, q.dtype)
+        q = apply_rotary_emb(q, cos, sin)
+        k = apply_rotary_emb(k, cos, sin)
+        # Shift after RoPE so source token t-1 keeps its original positional phase.
+        k = torch.cat((torch.zeros_like(k[:, :, :1, :]), k[:, :, :-1, :]), dim=2)
+        v = torch.cat((torch.zeros_like(v[:, :, :1, :]), v[:, :, :-1, :]), dim=2)
+        y = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=None,
+            is_causal=True,
+            enable_gqa=(self.num_kv_heads != self.num_heads),
+        )
+        y = y.transpose(1, 2).contiguous().reshape(bsz, seqlen, dim)
+        gate = self.feedback_gate.to(dtype=x.dtype)
+        return gate * self.proj(y) + (gate - gate.detach()) * y  # zero-value bootstrap for gate grad
+
+
 class MLP(nn.Module):
     # relu^2 MLP from the original modded-nanogpt setup
     def __init__(self, dim: int, mlp_mult: int):
@@ -654,14 +711,18 @@ class Block(nn.Module):
         self.mlp_norm = RMSNorm()
         self.attn = CausalSelfAttention(dim, num_heads, num_kv_heads, rope_base, qk_gain_init)
         self.mlp = MLP(dim, mlp_mult)
+        self.feedback_attn: FeedbackAttention | None = None
         self.attn_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.mlp_scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
         self.resid_mix = nn.Parameter(torch.stack((torch.ones(dim), torch.zeros(dim))).float())
 
-    def forward(self, x: Tensor, x0: Tensor) -> Tensor:
+    def forward(self, x: Tensor, x0: Tensor, feedback_kv: Tensor | None = None) -> Tensor:
         mix = self.resid_mix.to(dtype=x.dtype)
         x = mix[0][None, None, :] * x + mix[1][None, None, :] * x0
-        attn_out = self.attn(self.attn_norm(x))
+        attn_in = self.attn_norm(x)
+        attn_out = self.attn(attn_in)
+        if feedback_kv is not None and self.feedback_attn is not None:
+            attn_out = attn_out + self.feedback_attn(attn_in, feedback_kv)
         x = x + self.attn_scale.to(dtype=x.dtype)[None, None, :] * attn_out
         x = x + self.mlp_scale.to(dtype=x.dtype)[None, None, :] * self.mlp(self.mlp_norm(x))
         return x
@@ -681,6 +742,7 @@ class GPT(nn.Module):
         logit_softcap: float,
         rope_base: float,
         qk_gain_init: float,
+        feedback_layers: tuple[int, ...] = (),
     ):
         super().__init__()
         if logit_softcap <= 0.0:
@@ -691,6 +753,9 @@ class GPT(nn.Module):
         self.tok_emb = nn.Embedding(vocab_size, model_dim)
         self.num_encoder_layers = num_layers // 2
         self.num_decoder_layers = num_layers - self.num_encoder_layers
+        self.feedback_layer_indices = tuple(feedback_layers)
+        if any(i < 0 or i >= self.num_encoder_layers for i in self.feedback_layer_indices):
+            raise ValueError(f"feedback layers must be encoder indices < {self.num_encoder_layers}")
         self.num_skip_weights = min(self.num_encoder_layers, self.num_decoder_layers)
         self.skip_weights = nn.Parameter(torch.ones(self.num_skip_weights, model_dim, dtype=torch.float32))
         self.blocks = nn.ModuleList(
@@ -711,6 +776,13 @@ class GPT(nn.Module):
         if self.lm_head is not None:
             self.lm_head._zero_init = True
         self._init_weights()
+        for layer_idx in self.feedback_layer_indices:
+            self.blocks[layer_idx].feedback_attn = FeedbackAttention(
+                model_dim,
+                num_heads,
+                num_kv_heads,
+                rope_base,
+            )
 
     def _init_weights(self) -> None:
         if self.tie_embeddings:
@@ -719,19 +791,26 @@ class GPT(nn.Module):
             if isinstance(module, nn.Linear) and getattr(module, "_zero_init", False):
                 nn.init.zeros_(module.weight)
 
-    def _hidden_states(self, input_ids: Tensor) -> Tensor:
+    def _pre_final_hidden(self, input_ids: Tensor, feedback_kv: Tensor | None = None) -> Tensor:
         x = self.tok_emb(input_ids)
         x = F.rms_norm(x, (x.size(-1),))
         x0 = x
         skips: list[Tensor] = []
         # First half stores skips; second half reuses them in reverse order.
         for i in range(self.num_encoder_layers):
-            x = self.blocks[i](x, x0)
+            x = self.blocks[i](x, x0, feedback_kv)
             skips.append(x)
         for i in range(self.num_decoder_layers):
             if skips:
                 x = x + self.skip_weights[i].to(dtype=x.dtype)[None, None, :] * skips.pop()
-            x = self.blocks[self.num_encoder_layers + i](x, x0)
+            x = self.blocks[self.num_encoder_layers + i](x, x0, feedback_kv)
+        return x
+
+    def compute_h_final(self, input_ids: Tensor) -> Tensor:
+        return self._pre_final_hidden(input_ids, feedback_kv=None)
+
+    def _hidden_states(self, input_ids: Tensor, feedback_kv: Tensor | None = None) -> Tensor:
+        x = self._pre_final_hidden(input_ids, feedback_kv=feedback_kv)
         return self.final_norm(x)
 
     def _project_logits(self, hidden: Tensor) -> Tensor:
@@ -743,8 +822,8 @@ class GPT(nn.Module):
             logits_proj = self.lm_head(hidden)
         return self.logit_softcap * torch.tanh(logits_proj / self.logit_softcap)
 
-    def forward(self, input_ids: Tensor, target_ids: Tensor) -> Tensor:
-        hidden = self._hidden_states(input_ids).reshape(-1, self.tok_emb.weight.size(-1))
+    def forward(self, input_ids: Tensor, target_ids: Tensor, feedback_kv: Tensor | None = None) -> Tensor:
+        hidden = self._hidden_states(input_ids, feedback_kv=feedback_kv).reshape(-1, self.tok_emb.weight.size(-1))
         logits = self._project_logits(hidden)
         return F.cross_entropy(logits.float(), target_ids.reshape(-1), reduction="mean")
 
@@ -776,6 +855,19 @@ class GPT(nn.Module):
 # -----------------------------
 # TRAINING
 # -----------------------------
+
+def parse_feedback_layers(spec: str, num_encoder_layers: int) -> tuple[int, ...]:
+    raw = spec.strip()
+    if raw == "" or raw.lower() == "all":
+        return tuple(range(num_encoder_layers))
+    if raw.lower() in {"none", "off"}:
+        return ()
+    layers = tuple(sorted({int(part.strip()) for part in raw.split(",") if part.strip()}))
+    for layer_idx in layers:
+        if layer_idx < 0 or layer_idx >= num_encoder_layers:
+            raise ValueError(f"FEEDBACK_LAYERS contains {layer_idx}, expected encoder index < {num_encoder_layers}")
+    return layers
+
 
 def main() -> None:
     global zeropower_via_newtonschulz5
@@ -898,6 +990,16 @@ def main() -> None:
     # MODEL + OPTIMIZER SETUP
     # -----------------------------
 
+    if not 0.0 <= args.feedback_phase_start_frac <= 1.0:
+        raise ValueError(f"FEEDBACK_PHASE_START_FRAC must be in [0, 1], got {args.feedback_phase_start_frac}")
+    feedback_layer_indices = (
+        parse_feedback_layers(args.feedback_layers, args.num_layers // 2)
+        if args.feedback_enable
+        else ()
+    )
+    feedback_configured = args.feedback_enable and len(feedback_layer_indices) > 0
+    feedback_phase_start_step = min(args.iterations, int(args.iterations * args.feedback_phase_start_frac))
+
     base_model = GPT(
         vocab_size=args.vocab_size,
         num_layers=args.num_layers,
@@ -910,12 +1012,14 @@ def main() -> None:
         logit_softcap=args.logit_softcap,
         rope_base=args.rope_base,
         qk_gain_init=args.qk_gain_init,
+        feedback_layers=feedback_layer_indices,
     ).to(device).bfloat16()
     for module in base_model.modules():
         if isinstance(module, CastedLinear):
             module.float()
     restore_low_dim_params_to_fp32(base_model)
     compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
+    compiled_h_final = torch.compile(base_model.compute_h_final, dynamic=False, fullgraph=True)
     model: nn.Module = DDP(compiled_model, device_ids=[local_rank], broadcast_buffers=False) if distributed else compiled_model
 
     # Optimizer split:
@@ -924,15 +1028,25 @@ def main() -> None:
     # - matrix params in transformer blocks use MATRIX_LR via Muon
     # - vectors/scalars use SCALAR_LR via Adam
     block_named_params = list(base_model.blocks.named_parameters())
+    feedback_matrix_params = [
+        p
+        for name, p in block_named_params
+        if "feedback_attn" in name and p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+    ]
+    feedback_gate_params = [p for name, p in block_named_params if "feedback_gate" in name]
     matrix_params = [
         p
         for name, p in block_named_params
-        if p.ndim == 2 and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        if (
+            "feedback_attn" not in name
+            and p.ndim == 2
+            and not any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        )
     ]
     scalar_params = [
         p
         for name, p in block_named_params
-        if p.ndim < 2 or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS)
+        if "feedback_gate" not in name and (p.ndim < 2 or any(pattern in name for pattern in CONTROL_TENSOR_NAME_PATTERNS))
     ]
     if base_model.skip_weights.numel() > 0:
         scalar_params.append(base_model.skip_weights)
@@ -951,8 +1065,31 @@ def main() -> None:
     )
     for group in optimizer_muon.param_groups:
         group["base_lr"] = args.matrix_lr
+        group["feedback_lr_mult"] = 1.0
+    if feedback_matrix_params:
+        optimizer_muon.add_param_group(
+            {
+                "params": feedback_matrix_params,
+                "lr": args.matrix_lr,
+                "base_lr": args.matrix_lr,
+                "feedback_lr_mult": args.feedback_gate_lr_mult,
+                "momentum": args.muon_momentum,
+                "backend_steps": args.muon_backend_steps,
+                "nesterov": True,
+            }
+        )
+    scalar_groups = [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr, "feedback_lr_mult": 1.0}]
+    if feedback_gate_params:
+        scalar_groups.append(
+            {
+                "params": feedback_gate_params,
+                "lr": args.scalar_lr * args.feedback_gate_lr_mult,
+                "base_lr": args.scalar_lr,
+                "feedback_lr_mult": args.feedback_gate_lr_mult,
+            }
+        )
     optimizer_scalar = torch.optim.Adam(
-        [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
+        scalar_groups,
         betas=(args.beta1, args.beta2),
         eps=args.adam_eps,
         fused=True,
@@ -972,6 +1109,11 @@ def main() -> None:
     log0(f"world_size:{world_size} grad_accum_steps:{grad_accum_steps}")
     log0("sdp_backends:cudnn=False flash=True mem_efficient=False math=False")
     log0(f"attention_mode:gqa num_heads:{args.num_heads} num_kv_heads:{args.num_kv_heads}")
+    log0(
+        f"feedback_attention:enabled:{feedback_configured} layers:{','.join(map(str, feedback_layer_indices)) or 'none'} "
+        f"phase_start_step:{feedback_phase_start_step} phase_start_frac:{args.feedback_phase_start_frac:.4f} "
+        f"lr_mult:{args.feedback_gate_lr_mult}"
+    )
     log0(
         f"tie_embeddings:{args.tie_embeddings} embed_lr:{token_lr} "
         f"head_lr:{args.head_lr if base_model.lm_head is not None else 0.0} "
@@ -1007,6 +1149,33 @@ def main() -> None:
         remaining_ms = max(max_wallclock_ms - elapsed_ms, 0.0)
         return remaining_ms / max(warmdown_ms, 1e-9) if remaining_ms <= warmdown_ms else 1.0
 
+    def detached_h_final(x: Tensor) -> Tensor:
+        # Stop-grad feedback keeps phase-2 training sequence-parallel.
+        with torch.inference_mode():
+            h_final_inf = compiled_h_final(x)
+        return h_final_inf.detach().clone()
+
+    def run_val(feedback_active: bool = False) -> tuple[float, float]:
+        return eval_val(
+            args, model, compiled_h_final, rank, world_size, device, grad_accum_steps,
+            val_tokens, base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+            feedback_active,
+        )
+
+    def feedback_stats() -> tuple[str, dict[str, float]]:
+        parts: list[str] = []
+        metrics: dict[str, float] = {}
+        for layer_idx in feedback_layer_indices:
+            feedback = base_model.blocks[layer_idx].feedback_attn
+            if feedback is None:
+                continue
+            gate = float(feedback.feedback_gate.detach().float().item())
+            proj_rms = float(feedback.proj.weight.detach().float().pow(2).mean().sqrt().item())
+            parts.append(f"L{layer_idx}:gate:{gate:.6e}:proj_rms:{proj_rms:.6e}")
+            metrics[f"feedback/layer_{layer_idx}_gate"] = gate
+            metrics[f"feedback/layer_{layer_idx}_proj_rms"] = proj_rms
+        return " ".join(parts), metrics
+
     # Warmup primes the compiled forward/backward/optimizer paths, then we restore the
     # initial weights/optimizer state so measured training starts from the true init.
     if args.warmup_steps > 0:
@@ -1027,6 +1196,20 @@ def main() -> None:
             zero_grad_all()
             if args.warmup_steps <= 20 or (warmup_step + 1) % 10 == 0 or warmup_step + 1 == args.warmup_steps:
                 log0(f"warmup_step:{warmup_step + 1}/{args.warmup_steps}")
+        if feedback_configured:
+            zero_grad_all()
+            for micro_step in range(grad_accum_steps):
+                if distributed:
+                    model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
+                x, y = train_loader.next_batch(args.train_batch_tokens, args.train_seq_len, grad_accum_steps)
+                h_final = detached_h_final(x)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+                    warmup_loss = model(x, y, h_final)
+                (warmup_loss * grad_scale).backward()
+            for opt in optimizers:
+                opt.step()
+            zero_grad_all()
+            log0("warmup_feedback_step:1/1")
         base_model.load_state_dict(initial_model_state, strict=True)
         for opt, state in zip(optimizers, initial_optimizer_states, strict=True):
             opt.load_state_dict(state)
@@ -1045,25 +1228,57 @@ def main() -> None:
     t0 = time.perf_counter()
 
     step = 0
+    feedback_boundary_checked = False
     while True:
+        phase2_active = feedback_configured and step >= feedback_phase_start_step
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
 
-        should_validate = last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0)
+        should_validate = (
+            last_step
+            or (args.val_loss_every > 0 and step % args.val_loss_every == 0)
+            or (phase2_active and not feedback_boundary_checked and step == feedback_phase_start_step)
+        )
         if should_validate:
             torch.cuda.synchronize()
             training_time_ms += 1000.0 * (time.perf_counter() - t0)
-            val_loss, val_bpb = eval_val(
-                args,
-                model,
-                rank,
-                world_size,
-                device,
-                grad_accum_steps,
-                val_tokens,
-                base_bytes_lut,
-                has_leading_space_lut,
-                is_boundary_token_lut,
-            )
+            if phase2_active and not feedback_boundary_checked and step == feedback_phase_start_step:
+                standard_val_loss, standard_val_bpb = run_val(False)
+                feedback_val_loss, feedback_val_bpb = run_val(True)
+                boundary_diff = abs(feedback_val_loss - standard_val_loss)
+                log0(
+                    f"feedback_phase_boundary step:{step} standard_val_loss:{standard_val_loss:.8f} "
+                    f"feedback_val_loss:{feedback_val_loss:.8f} diff:{boundary_diff:.8e}"
+                )
+                with torch.no_grad():
+                    for layer_idx in feedback_layer_indices:
+                        feedback = base_model.blocks[layer_idx].feedback_attn
+                        if feedback is not None:
+                            feedback.feedback_gate.zero_()
+                gateoff_val_loss, gateoff_val_bpb = run_val(True)
+                gateoff_diff = abs(gateoff_val_loss - standard_val_loss)
+                log0(
+                    f"feedback_gate_off step:{step} standard_val_loss:{standard_val_loss:.8f} "
+                    f"gateoff_val_loss:{gateoff_val_loss:.8f} diff:{gateoff_diff:.8e}"
+                )
+                if boundary_diff > 1e-5 or gateoff_diff > 1e-5:
+                    raise RuntimeError(
+                        f"feedback zero-init invariance failed: boundary_diff={boundary_diff} gateoff_diff={gateoff_diff}"
+                    )
+                feedback_boundary_checked = True
+                val_loss, val_bpb = feedback_val_loss, feedback_val_bpb
+                wandb_log(
+                    {
+                        "feedback/phase_boundary_diff": boundary_diff,
+                        "feedback/gate_off_diff": gateoff_diff,
+                        "feedback/standard_val_loss": standard_val_loss,
+                        "feedback/standard_val_bpb": standard_val_bpb,
+                        "feedback/gateoff_val_loss": gateoff_val_loss,
+                        "feedback/gateoff_val_bpb": gateoff_val_bpb,
+                    },
+                    step=step,
+                )
+            else:
+                val_loss, val_bpb = run_val(phase2_active)
             log0(
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                 f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
@@ -1096,8 +1311,9 @@ def main() -> None:
             if distributed:
                 model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
             x, y = train_loader.next_batch(args.train_batch_tokens, args.train_seq_len, grad_accum_steps)
+            h_final = detached_h_final(x) if phase2_active else None
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                loss = model(x, y)
+                loss = model(x, y, h_final) if phase2_active else model(x, y)
             train_loss += loss.detach()
             (loss * grad_scale).backward()
         train_loss /= grad_accum_steps
@@ -1109,7 +1325,8 @@ def main() -> None:
 
         for opt in optimizers:
             for group in opt.param_groups:
-                group["lr"] = group["base_lr"] * scale
+                feedback_mult = group.get("feedback_lr_mult", 1.0) if phase2_active else 1.0
+                group["lr"] = group["base_lr"] * scale * feedback_mult
 
         if args.grad_clip_norm > 0:
             torch.nn.utils.clip_grad_norm_(base_model.parameters(), args.grad_clip_norm)
@@ -1118,6 +1335,13 @@ def main() -> None:
         zero_grad_all()
 
         step += 1
+        if phase2_active:
+            phase2_steps_done = step - feedback_phase_start_step
+            if phase2_steps_done == 1 or phase2_steps_done % 10 == 0:
+                stats_msg, stats_metrics = feedback_stats()
+                if stats_msg:
+                    log0(f"feedback_stats step:{step} phase2_step:{phase2_steps_done} {stats_msg}")
+                    wandb_log(stats_metrics, step=step)
         approx_training_time_ms = training_time_ms + 1000.0 * (time.perf_counter() - t0)
         should_log_train = (
             args.train_log_every > 0
@@ -1209,18 +1433,7 @@ def main() -> None:
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
-    q_val_loss, q_val_bpb = eval_val(
-        args,
-        model,
-        rank,
-        world_size,
-        device,
-        grad_accum_steps,
-        val_tokens,
-        base_bytes_lut,
-        has_leading_space_lut,
-        is_boundary_token_lut,
-    )
+    q_val_loss, q_val_bpb = run_val(feedback_configured and step >= feedback_phase_start_step)
     torch.cuda.synchronize()
     log0(
         f"final_int8_zlib_roundtrip val_loss:{q_val_loss:.4f} val_bpb:{q_val_bpb:.4f} "
